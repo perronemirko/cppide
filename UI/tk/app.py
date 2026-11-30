@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """CppIDE - mini IDE per C++ in Python + Tkinter (solo libreria standard).
 
+Backend Tkinter dell'IDE: contiene tutta la logica dell'interfaccia.
+Avviato da main.py tramite il selettore UI (UI/__init__.py):
+    python3 main.py [--ui tk|qt] [cartella_progetto]
+
 Funzioni:
   - editor a schede con numeri di riga e syntax highlighting
   - client LSP scritto da zero (JSON-RPC su stdio) che parla con clangd:
@@ -24,7 +28,7 @@ Funzioni:
   - chat AI verso un server OpenAI-compatible (LM Studio, Ollama, llama.cpp, vLLM...)
 
 Requisiti (Linux):  sudo apt install python3-tk clangd cmake ripgrep lldb gdb git
-Uso:                python3 cppide.py [cartella_progetto]
+Uso:                python3 main.py [--ui tk|qt] [cartella_progetto]
 """
 import bisect
 import codecs
