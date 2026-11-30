@@ -114,6 +114,328 @@ def save_config(cfg):
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
 
 
+# --- file: fine riga, codifica, .editorconfig, scrittura atomica, recupero dopo crash
+RECOVERY_DIR = Path.home() / ".cache" / "cppide" / "recovery"
+AUTOSAVE_MS = 5000  # ogni quanto si salvano i buffer modificati nella cartella di recupero
+
+
+class FileFmt:
+    """Come era scritto il file su disco: il testo nell'editor ha sempre \\n, qui si ricorda il resto."""
+    __slots__ = ("enc", "bom", "eol", "mixed")
+
+    def __init__(self, enc="utf-8", bom=b"", eol="\n", mixed=False):
+        self.enc, self.bom, self.eol, self.mixed = enc, bom, eol, mixed
+
+    @property
+    def label(self):
+        name = {"utf-8": "UTF-8", "utf-16-le": "UTF-16 LE", "utf-16-be": "UTF-16 BE"}.get(self.enc, self.enc)
+        if self.bom and self.enc == "utf-8":
+            name += " BOM"
+        return name + "  " + {"\n": "LF", "\r\n": "CRLF", "\r": "CR"}[self.eol]
+
+
+def decode_bytes(raw, default_eol="\n"):
+    """bytes -> (testo con soli \\n, FileFmt). Non perde nulla: se non e' UTF-8 usa cp1252 o latin-1."""
+    bom, enc, text = b"", None, None
+    for b, e in ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+        if raw.startswith(b):
+            try:
+                text, bom, enc = raw[len(b):].decode(e), b, e
+                break
+            except UnicodeDecodeError:
+                pass
+    if enc is None:
+        if b"\0" in raw[:8192]:
+            raise ValueError("sembra un file binario")
+        for e in ("utf-8", "cp1252", "latin-1"):  # latin-1 decodifica qualunque byte
+            try:
+                text, enc = raw.decode(e), e
+                break
+            except UnicodeDecodeError:
+                pass
+    crlf = text.count("\r\n")
+    lf, cr = text.count("\n") - crlf, text.count("\r") - crlf
+    counts = {"\r\n": crlf, "\n": lf, "\r": cr}
+    eol = max(counts, key=lambda k: (counts[k], k == "\n")) if any(counts.values()) else default_eol
+    mixed = sum(1 for v in counts.values() if v) > 1
+    if crlf or cr:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, FileFmt(enc, bom, eol, mixed)
+
+
+def encode_text(text, fmt):
+    """Testo dell'editor -> bytes con fine riga e codifica originali. Se un carattere non entra nella
+    codifica del file (es. un '→' incollato in un file cp1252) si passa a UTF-8: fmt.enc cambia."""
+    if fmt.eol != "\n":
+        text = text.replace("\n", fmt.eol)
+    try:
+        return fmt.bom + text.encode(fmt.enc)
+    except UnicodeEncodeError:
+        fmt.enc, fmt.bom = "utf-8", b""
+        return text.encode("utf-8")
+
+
+CHARSETS = {"utf-8": ("utf-8", b""), "utf-8-bom": ("utf-8", codecs.BOM_UTF8), "latin1": ("latin-1", b""),
+            "utf-16le": ("utf-16-le", codecs.BOM_UTF16_LE), "utf-16be": ("utf-16-be", codecs.BOM_UTF16_BE)}
+
+
+def fmt_from_props(props):
+    """Formato di un file nuovo o vuoto: charset ed end_of_line di .editorconfig (altrimenti UTF-8 + LF)."""
+    enc, bom = CHARSETS.get(props.get("charset", ""), ("utf-8", b""))
+    return FileFmt(enc, bom, ec_eol(props))
+
+
+def read_file(path, props=None):
+    """Legge un file senza perdere nulla: (testo con soli \\n, FileFmt). Un file vuoto prende il formato
+    di .editorconfig; per gli altri vale quello che c'e' davvero sul disco."""
+    raw = Path(path).read_bytes()
+    if not raw:
+        return "", fmt_from_props(props or {})
+    return decode_bytes(raw, ec_eol(props or {}))
+
+
+def write_atomic(path, data):
+    """Scrive su un file temporaneo nella stessa cartella e poi lo rinomina sopra l'originale: un crash a
+    meta' non lascia mai un file troncato. Mantiene permessi e proprietario e segue i symlink."""
+    real = os.path.realpath(path)
+    d = os.path.dirname(real)
+    try:
+        st = os.stat(real)
+    except FileNotFoundError:
+        st = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".cppide-", suffix=".tmp", dir=d)
+    except OSError:  # cartella non scrivibile ma file si': ripiego non atomico
+        with open(real, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        return
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if st:
+            shutil.copymode(real, tmp)
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+        else:
+            um = os.umask(0)
+            os.umask(um)
+            os.chmod(tmp, 0o666 & ~um)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:  # rende duraturo anche il rename
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def write_text_file(path, text, fmt=None):
+    """Per i file modificati senza passare da un editor (rinomina simboli, CMakeLists...)."""
+    write_atomic(path, encode_text(text, fmt or FileFmt()))
+
+
+def create_text_file(path, text):
+    """File nuovo (da modello): fine riga, codifica e riga finale secondo .editorconfig."""
+    props = editorconfig(path)
+    write_text_file(path, ec_prepare_save(text, props), fmt_from_props(props))
+
+
+# --- .editorconfig
+def _ec_conv(p):
+    """Glob di .editorconfig -> frammento di regex."""
+    out, i, n = [], 0, len(p)
+    while i < n:
+        c = p[i]
+        if c == "*":
+            if p[i:i + 2] == "**":
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "\\" and i + 1 < n:
+            i += 1
+            out.append(re.escape(p[i]))
+        elif c == "[":
+            j = p.find("]", i + 1)
+            if j == -1:
+                out.append(r"\[")
+            else:
+                body = p[i + 1:j].replace("\\", "\\\\")
+                out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+                i = j
+        elif c == "{":
+            depth, j = 0, i
+            while j < n:
+                depth += (p[j] == "{") - (p[j] == "}")
+                if depth == 0:
+                    break
+                j += 1
+            inner = p[i + 1:j] if j < n else None
+            m = re.fullmatch(r"(-?\d+)\.\.(-?\d+)", inner or "")
+            if m:
+                lo, hi = sorted((int(m[1]), int(m[2])))
+                out.append("(?:" + "|".join(str(k) for k in range(lo, min(hi, lo + 2000) + 1)) + ")")
+                i = j
+            elif inner is not None and "," in inner:
+                parts, cur, d = [], "", 0
+                for ch in inner:
+                    if ch == "," and d == 0:
+                        parts.append(cur)
+                        cur = ""
+                        continue
+                    d += (ch == "{") - (ch == "}")
+                    cur += ch
+                parts.append(cur)
+                out.append("(?:" + "|".join(_ec_conv(x) for x in parts) + ")")
+                i = j
+            else:
+                out.append(r"\{")
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def _ec_parse(txt):
+    root, sections, cur = False, [], None
+    for raw in txt.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = {}
+            sections.append((line[1:-1], cur))
+        elif "=" in line:
+            k, v = (s.strip() for s in line.split("=", 1))
+            k, v = k.lower(), v.lower()
+            if cur is None:
+                root = root or (k == "root" and v == "true")
+            else:
+                cur[k] = v
+    return root, sections
+
+
+def editorconfig(path):
+    """Proprieta' di .editorconfig valide per il file (indent_style, indent_size, tab_width, end_of_line,
+    charset, trim_trailing_whitespace, insert_final_newline). Le piu' vicine al file vincono."""
+    path = os.path.abspath(path)
+    chain, d = [], os.path.dirname(path)
+    while True:
+        f = os.path.join(d, ".editorconfig")
+        if os.path.isfile(f):
+            try:
+                root, secs = _ec_parse(Path(f).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                root, secs = False, []
+            chain.append((d, secs))
+            if root:
+                break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    props = {}
+    for d, secs in reversed(chain):
+        rel = os.path.relpath(path, d).replace(os.sep, "/")
+        for pat, kv in secs:
+            if "/" in pat:
+                rx = _ec_conv(pat.lstrip("/"))
+            else:
+                rx = "(?:.*/)?" + _ec_conv(pat)
+            try:
+                if re.fullmatch(rx, rel):
+                    props.update(kv)
+            except re.error:
+                continue
+    props = {k: v for k, v in props.items() if v != "unset"}
+    if props.get("indent_size") == "tab":
+        props["indent_size"] = props.get("tab_width", "4")
+    return props
+
+
+def ec_eol(props, fallback="\n"):
+    return {"lf": "\n", "crlf": "\r\n", "cr": "\r"}.get(props.get("end_of_line", ""), fallback)
+
+
+def ec_indent_unit(props):
+    """Cosa inserisce un livello di indentazione: '\\t' oppure N spazi (default 4)."""
+    if props.get("indent_style") == "tab":
+        return "\t"
+    try:
+        return " " * max(1, min(16, int(props.get("indent_size", "4"))))
+    except ValueError:
+        return "    "
+
+
+def ec_prepare_save(text, props):
+    """trim_trailing_whitespace e insert_final_newline (il testo ha soli \\n)."""
+    if props.get("trim_trailing_whitespace") == "true":
+        text = re.sub(r"[ \t]+$", "", text, flags=re.M)
+    if props.get("insert_final_newline") == "true" and text and not text.endswith("\n"):
+        text += "\n"
+    elif props.get("insert_final_newline") == "false":
+        text = text.rstrip("\n") if text.strip("\n") else text
+    return text
+
+
+# --- recupero dopo un crash
+def _recovery_file(path):
+    import hashlib
+    return RECOVERY_DIR / (hashlib.sha1(os.fsencode(path)).hexdigest()[:20] + ".json")
+
+
+def recovery_write(path, text):
+    """Copia del buffer non salvato (JSON; scritta in modo atomico)."""
+    try:
+        RECOVERY_DIR.mkdir(parents=True, exist_ok=True)
+        data = {"path": path, "text": text, "base_mtime": _mtime(path), "time": time.time()}
+        write_atomic(_recovery_file(path), json.dumps(data).encode("utf-8"))
+    except (OSError, ValueError):
+        pass
+
+
+def recovery_drop(path):
+    try:
+        _recovery_file(path).unlink()
+    except OSError:
+        pass
+
+
+def recovery_list():
+    out = []
+    try:
+        files = sorted(RECOVERY_DIR.glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(d.get("path"), str) and isinstance(d.get("text"), str):
+                out.append(d)
+        except (OSError, ValueError):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    return out
+
+
 def uri_to_path(uri):
     return urllib.parse.unquote(urllib.parse.urlparse(uri).path)
 
@@ -434,6 +756,8 @@ class Editor(ttk.Frame):
         self.app, self.path, self.version = app, path, 1
         self.uri = Path(path).as_uri()
         self.dirty = False
+        self.fmt = FileFmt()      # codifica e fine riga del file su disco
+        self.ec = {}              # proprieta' di .editorconfig
         self._job = None
         self._n = 0
         self.pop = None
@@ -653,8 +977,44 @@ class Editor(ttk.Frame):
                 "textDocument": {"uri": self.uri, "version": self.version},
                 "contentChanges": [{"text": self.text.get("1.0", "end-1c")}]})
 
+    def _ec_fix_buffer(self):
+        """trim_trailing_whitespace / insert_final_newline di .editorconfig, applicati nel buffer
+        (cosi' l'editor mostra quello che va su disco). Ritorna True se ha cambiato qualcosa."""
+        t, ec = self.text, self.ec
+        text = t.get("1.0", "end-1c")
+        new = ec_prepare_save(text, ec)
+        if new == text:
+            return False
+        if ec.get("trim_trailing_whitespace") == "true":
+            _, idx = make_idx(text)
+            for m in reversed(list(re.finditer(r"[ \t]+$", text, re.M))):
+                t.delete(idx(m.start()), idx(m.end()))
+            text = t.get("1.0", "end-1c")
+        if ec.get("insert_final_newline") == "true" and text and not text.endswith("\n"):
+            t.insert("end-1c", "\n")
+        elif ec.get("insert_final_newline") == "false":
+            n = len(text) - len(text.rstrip("\n"))
+            if n and text.strip("\n"):
+                t.delete(f"end-1c-{n}c", "end-1c")
+        t.edit_modified(False)  # la modifica fa parte del salvataggio: non deve riaccendere il pallino
+        return True
+
     def save(self):
-        Path(self.path).write_text(self.text.get("1.0", "end-1c"), encoding="utf-8")
+        self.ec = editorconfig(self.path)
+        changed = self._ec_fix_buffer()
+        old_enc = self.fmt.enc
+        data = encode_text(self.text.get("1.0", "end-1c"), self.fmt)
+        write_atomic(self.path, data)
+        recovery_drop(self.path)
+        if self.fmt.enc != old_enc:
+            self.app.status.set(f"{os.path.basename(self.path)} contiene caratteri che non esistono in "
+                                f"{old_enc}: salvato in UTF-8")
+            self.app.update_fmt()
+        if changed:
+            self._edits_n += 1
+            if self._job:
+                self.after_cancel(self._job)
+            self.refresh()  # didChange a clangd + evidenziazione
         self.dirty = False
         self.app.refresh_tab(self)
         if self.app.lsp:
@@ -833,11 +1193,11 @@ class Editor(ttk.Frame):
         indent = re.match(r"[ \t]*", line).group()
         if line.rstrip().endswith("{"):
             if t.get("insert", "insert+1c") == "}":  # {|}  ->  apre un blocco con la } sotto
-                t.insert("insert", "\n" + indent + "    \n" + indent)
+                t.insert("insert", "\n" + indent + ec_indent_unit(self.ec) + "\n" + indent)
                 t.mark_set("insert", t.index("insert -1 lines lineend"))
                 t.see("insert")
                 return "break"
-            indent += "    "
+            indent += ec_indent_unit(self.ec)
         t.insert("insert", "\n" + indent)
         t.see("insert")
         return "break"
@@ -846,7 +1206,7 @@ class Editor(ttk.Frame):
         if self.pop:
             self.accept()
         else:
-            self.text.insert("insert", "    ")
+            self.text.insert("insert", ec_indent_unit(self.ec))
         return "break"
 
     def _escape(self, _e):
@@ -3529,7 +3889,7 @@ class FilesMixin:
         if created:
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                Path(path).write_text(new_file_template(path), encoding="utf-8")
+                create_text_file(path, new_file_template(path))
             except OSError as e:
                 messagebox.showerror("CppIDE", f"Impossibile creare il file: {e}", parent=self)
                 return
@@ -3581,8 +3941,8 @@ class FilesMixin:
             return
         head, body = class_files_text(cls, ns)
         try:
-            Path(hp).write_text(head, encoding="utf-8")
-            Path(cp).write_text(body, encoding="utf-8")
+            create_text_file(hp, head)
+            create_text_file(cp, body)
         except OSError as e:
             messagebox.showerror("CppIDE", f"Impossibile creare i file: {e}", parent=self)
             return
@@ -3598,8 +3958,8 @@ class FilesMixin:
             cm = os.path.join(d, "CMakeLists.txt")
             if os.path.isfile(cm):
                 try:
-                    txt = Path(cm).read_text(encoding="utf-8")
-                except OSError:
+                    txt, cm_fmt = read_file(cm)
+                except (OSError, ValueError):
                     txt = None
                 rel = os.path.relpath(src, d).replace(os.sep, "/")
                 res = cmake_add_source(txt, rel) if txt else None
@@ -3616,7 +3976,7 @@ class FilesMixin:
                             self.status.set("CMakeLists.txt ha modifiche non salvate: aggiungi il file a mano")
                             return
                         try:
-                            Path(cm).write_text(new_txt, encoding="utf-8")
+                            write_text_file(cm, new_txt, cm_fmt)
                         except OSError as e:
                             self.status.set(f"Impossibile scrivere {cm}: {e}")
                             return
@@ -3640,6 +4000,7 @@ class FilesMixin:
         self.diags.pop(old_uri, None)
         self.editors.pop(old_path, None)
         self.cfg.get("breakpoints", {}).pop(old_path, None)
+        recovery_drop(old_path)
         ed.path, ed.uri = new, Path(new).as_uri()
         self.editors[new] = ed
         ed.version += 1
@@ -3959,10 +4320,12 @@ class FilesMixin:
     def reload_editor(self, ed):
         """Rilegge il file dal disco mantenendo cursore, scorrimento e breakpoint."""
         try:
-            data = Path(ed.path).read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
+            ed.ec = editorconfig(ed.path)
+            data, ed.fmt = read_file(ed.path, ed.ec)
+        except (OSError, ValueError) as e:
             self.status.set(f"Impossibile rileggere {os.path.basename(ed.path)}: {e}")
             return
+        recovery_drop(ed.path)
         t = ed.text
         if ed._job:
             ed.after_cancel(ed._job)
@@ -3991,6 +4354,7 @@ class FilesMixin:
         ed._mtime = _mtime(ed.path)
         self.update_help(ed)
         self.update_outline(ed)
+        self.update_fmt()
 
 
 class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.Tk):
@@ -4031,12 +4395,14 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(30, self._pump)
+        self.after(AUTOSAVE_MS, self._autosave_tick)
         last = self.cfg.get("last_project", "")
         folder = folder or (last if last and os.path.isdir(last) else None)
         if folder:
             self.open_folder(folder)  # avvia anche clangd e riapre i file della sessione
         else:
             self.start_lsp()
+        self.after(800, self.offer_recovery)
 
     def _pump(self):
         try:
@@ -4221,7 +4587,7 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         center = tk.PanedWindow(outer, orient="vertical", sashwidth=5)
         self.nb = CloseableNotebook(center, self.close_tab)
         self.nb.bind("<<NotebookTabChanged>>",
-                     lambda e: (self.update_help(), self.update_outline(), self.asm_refresh()))
+                     lambda e: (self.update_help(), self.update_outline(), self.asm_refresh(), self.update_fmt()))
         center.add(self.nb, height=600)
         self.bottom = ttk.Notebook(center)
         pf = ttk.Frame(self.bottom)
@@ -4280,7 +4646,11 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
 
         outer.add(self._build_ai(outer), width=380)
 
-        ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", side="bottom")
+        sb = ttk.Frame(self)
+        sb.pack(fill="x", side="bottom")
+        self.fileinfo_var = tk.StringVar()
+        ttk.Label(sb, textvariable=self.fileinfo_var, anchor="e").pack(side="right", padx=8)
+        ttk.Label(sb, textvariable=self.status, anchor="w").pack(side="left", fill="x", expand=True)
 
         # zoom: Ctrl + rotella su ogni sezione; Ctrl +/-/0 sulla sezione col focus
         zw = {"tree": (self.tree, self.outline, self.dbg_vars, self.test_tree),
@@ -4389,12 +4759,14 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         if path in self.editors:
             self.nb.select(self.editors[path])
             return self.editors[path]
+        props = editorconfig(path)
         try:
-            data = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
-            messagebox.showerror("CppIDE", str(e), parent=self)
+            data, fmt = read_file(path, props)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("CppIDE", f"{os.path.basename(path)}: {e}", parent=self)
             return None
         ed = Editor(self.nb, self, path)
+        ed.fmt, ed.ec = fmt, props
         self.nb.add(ed, text=os.path.basename(path))
         self.nb.select(ed)
         ed.text.insert("1.0", data)
@@ -4411,6 +4783,12 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self.update_outline(ed)
         self.files_bind_editor(ed)
         ed.text.focus_set()
+        self.update_fmt()
+        if fmt.mixed:
+            self.status.set(f"{os.path.basename(path)}: fine riga miste, al salvataggio diventano tutte "
+                            f"{fmt.label.split()[-1]}")
+        elif fmt.enc not in ("utf-8", "utf-16-le", "utf-16-be"):
+            self.status.set(f"{os.path.basename(path)} non e' UTF-8: lo leggo come {fmt.enc} e lo salvo uguale")
         return ed
 
     def current_editor(self):
@@ -4419,6 +4797,62 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
 
     def refresh_tab(self, ed):
         self.nb.tab(ed, text=os.path.basename(ed.path) + (" ●" if ed.dirty else ""))
+
+    def update_fmt(self):
+        ed = self.current_editor()
+        self.fileinfo_var.set(ed.fmt.label if ed else "")
+
+    # --- salvataggio automatico dei buffer modificati e recupero dopo un crash
+    def _autosave_tick(self):
+        try:
+            for ed in list(self.editors.values()):
+                if ed.dirty and getattr(ed, "_rec_n", None) != ed._edits_n:
+                    recovery_write(ed.path, ed.text.get("1.0", "end-1c"))
+                    ed._rec_n = ed._edits_n
+        except Exception:
+            traceback.print_exc()
+        self.after(AUTOSAVE_MS, self._autosave_tick)
+
+    def offer_recovery(self):
+        """All'avvio: ripropone i buffer non salvati di una sessione finita male (o chiusa senza salvare)."""
+        todo = []
+        for d in recovery_list():
+            p = d["path"]
+            try:
+                disk, _ = read_file(p)
+            except (OSError, ValueError):
+                recovery_drop(p)  # il file non c'e' piu'
+                continue
+            if disk == d["text"]:
+                recovery_drop(p)  # gia' identico a quello su disco
+                continue
+            todo.append((d, _mtime(p) != d.get("base_mtime")))
+        if not todo:
+            return
+        lines = [("⚠ " if changed else "• ") + d["path"] for d, changed in todo[:12]]
+        more = f"\n… e altri {len(todo) - 12}" if len(todo) > 12 else ""
+        warn = "\n\n⚠ = il file e' cambiato anche sul disco dopo l'ultimo salvataggio automatico." \
+            if any(c for _, c in todo) else ""
+        if not messagebox.askyesno(
+                "CppIDE", "Ci sono modifiche non salvate dell'ultima sessione:\n\n" + "\n".join(lines) + more +
+                warn + "\n\nRipristinarle?", parent=self):
+            for d, _ in todo:
+                recovery_drop(d["path"])
+            return
+        for d, _ in todo:
+            ed = self.open_file(d["path"])
+            if not ed:
+                continue
+            t = ed.text
+            t.delete("1.0", "end")
+            t.insert("1.0", d["text"])
+            t.edit_reset()
+            t.edit_modified(False)
+            ed.dirty = True
+            ed._edits_n += 1
+            self.refresh_tab(ed)
+            ed.refresh()
+        self.status.set(f"Ripristinati {len(todo)} file con modifiche non salvate")
 
     def save(self):
         ed = self.current_editor()
@@ -4446,6 +4880,8 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
                 return
             if ans:
                 ed.save()
+            else:
+                recovery_drop(ed.path)
         self.store_bps(ed)
         if self.lsp:
             self.lsp.notify("textDocument/didClose", {"textDocument": {"uri": ed.uri}})
@@ -4671,9 +5107,9 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
                     if save_open:
                         ed.save()
                 else:
-                    txt = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
-                    Path(path).write_text(apply_text_edits(txt, eds), encoding="utf-8", errors="surrogateescape")
-            except OSError as e:
+                    txt, fmt = read_file(path)
+                    write_text_file(path, apply_text_edits(txt, eds), fmt)
+            except (OSError, ValueError) as e:
                 self.status.set(f"Errore su {path}: {e}")
                 continue
             nfiles += 1
@@ -5377,9 +5813,14 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self.start_lsp()
 
     def on_close(self):
-        if any(e.dirty for e in self.editors.values()):
-            if not messagebox.askyesno("CppIDE", "Ci sono modifiche non salvate. Uscire?", parent=self):
+        dirty = [e for e in self.editors.values() if e.dirty]
+        if dirty:
+            if not messagebox.askyesno("CppIDE", "Ci sono modifiche non salvate. Uscire?\n\n"
+                                       "Ne resta una copia: all'avvio successivo potrai ripristinarle.",
+                                       parent=self):
                 return
+            for e in dirty:
+                recovery_write(e.path, e.text.get("1.0", "end-1c"))
         self.save_session()
         self.dbg_shutdown()
         self.term_shutdown()
