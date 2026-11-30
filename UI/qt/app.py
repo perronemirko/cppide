@@ -36,7 +36,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QEvent, QTimer, QKeyCombination
 from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout,
-                               QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
+                               QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QTextBrowser,
                                QTextEdit, QTreeWidget, QVBoxLayout, QWidget)
 
@@ -813,6 +813,7 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
             ed.text.setFocus()
 
     def chat_write(self, text, tag=None):
+        from PySide6.QtGui import QColor, QTextCursor, QTextCharFormat
         c = QTextCursor(self.chat.document())
         c.movePosition(QTextCursor.End)
         if tag == "you":
