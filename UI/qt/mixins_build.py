@@ -357,6 +357,7 @@ class BuildMixin:
         cur = self.current_editor()
         if pos and cur:
             self.goto(cur.path, pos[0], pos[1])
+            self.diagram_refresh(cur)  # aggiorna il diagramma alla nuova posizione
 
     # --- Help (documentazione Javadoc/Doxygen del file aperto)
     def update_help(self, ed=None):

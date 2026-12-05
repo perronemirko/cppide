@@ -46,6 +46,7 @@ from .lsp_client import LspClient
 from .mixins_debug import DebugMixin
 from .mixins_term import TermMixin
 from .mixins_panels import GitMixin, TestMixin, AsmMixin
+from .mixins_diagram import DiagramMixin
 from .mixins_files import FilesMixin
 from .mixins_build import BuildMixin
 
@@ -60,7 +61,7 @@ class _Status:
         self.win.statusBar().showMessage(str(text))
 
 
-class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, QMainWindow):
+class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, DiagramMixin, QMainWindow):
     def __init__(self, folder=None):
         super().__init__()
         self.setWindowTitle("CppIDE")
@@ -82,6 +83,7 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
         self.git_init()
         self.test_init()
         self.asm_init()
+        self.diagram_init()
         self._cdb_cache = None
         self._outline_token = 0
         self._outline_sig = None
@@ -90,7 +92,7 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
         self.zoom = {**core.DEFAULT_ZOOM, **self.cfg.get("zoom", {})}
         self._zoom_save = None
         mono, sans = "DejaVu Sans Mono", "DejaVu Sans"
-        self.fonts = {k: QFont(mono if k in ("editor", "problems", "output") else sans, self.zoom[k])
+        self.fonts = {k: QFont(mono if k in ("editor", "problems", "output", "diagram") else sans, self.zoom[k])
                       for k in core.DEFAULT_ZOOM}
         self.help_fonts = [QFont(mono, self.zoom["help"], QFont.Bold),
                            QFont(sans, self.zoom["help"], QFont.Bold)]
@@ -237,6 +239,8 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
         self.bottom.addTab(self.test_frame, "Test")
         self.asm_frame = self._build_asm()
         self.bottom.addTab(self.asm_frame, "Assembly")
+        self.diagram_frame = self._build_diagram()
+        self.bottom.addTab(self.diagram_frame, "Diagram")
         self.bottom.currentChanged.connect(lambda _i: self._bottom_tab())
         center.addWidget(self.bottom)
         center.setStretchFactor(1, 8)
@@ -258,7 +262,8 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
         zw = {"tree": (self.tree, self.outline),
               "problems": (self.prob, self.found),
               "output": (self.out, self.dbg_con, self.term, self.git_diff, self.test_det, self.asm_text),
-              "chat": (self.chat, self.inp), "help": (self.helpbox,)}
+              "chat": (self.chat, self.inp), "help": (self.helpbox,),
+              "diagram": (self.diagram_canvas, self.diagram_info_panel)}
         self.zoom_widgets = {id(w): sec for sec, ws in zw.items() for w in ws}
         for ws in zw.values():
             for w in ws:
@@ -413,11 +418,14 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
 
         s = mb.addMenu("&Impostazioni")
         self.unused_var = QAction("Evidenzia variabili non usate", s, checkable=True,
-                                  checked=bool(self.cfg.get("unused_vars", True)))
+                                   checked=bool(self.cfg.get("unused_vars", True)))
         self.unused_var.toggled.connect(lambda _c: self.toggle_unused())
         self.fmt_var = QAction("Formatta al salvataggio (clang-format)", s, checkable=True,
                                checked=bool(self.cfg.get("format_on_save", False)))
         self.fmt_var.toggled.connect(lambda _c: self.toggle_fmt())
+        self.diagram_var = QAction("Diagramma visivo delle funzioni", s, checkable=True,
+                                   checked=bool(self.cfg.get("diagram_enabled", True)))
+        self.diagram_var.toggled.connect(lambda _c: self.diagram_toggle())
         asm_act = s.addAction("Assembly in tempo reale (usa CPU)")
         asm_act.setCheckable(True)
         asm_act.setChecked(bool(self.cfg.get("asm_enabled", False)))
@@ -503,11 +511,14 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
             self.term.setFocus()
         elif self.bottom.currentWidget() == self.asm_frame:  # l'assembly si compila solo a scheda visibile
             self.asm_refresh()
+        elif self.bottom.currentWidget() == self.diagram_frame:  # il diagramma si aggiorna alla scheda visibile
+            self.diagram_refresh()
 
     def _tab_changed(self, _i):
         self.update_help()
         self.update_outline()
         self.asm_refresh()
+        self.diagram_refresh()
         self.update_fmt()
 
     # --- zoom ----------------------------------------------------------------
@@ -556,6 +567,8 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
         elif sec == "help":
             for hf in self.help_fonts:
                 hf.setPointSize(n)
+        elif sec == "diagram":
+            self.diagram_canvas.update()  # il canvas si ridisegna con la nuova font
         self.status.set("Zoom %s: %d pt   (Ctrl+rotella, Ctrl+0 = reset)" % (core.ZOOM_NAMES[sec], n))
         self.cfg["zoom"] = dict(self.zoom)
         if self._zoom_save:
@@ -920,6 +933,7 @@ class App(BuildMixin, FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, Debu
         self.dbg_shutdown()
         self.term_shutdown()
         self.asm_shutdown()
+        self.diagram_shutdown()
         if self.job not in (None, True):
             self.stop_job()
         if self.lsp:

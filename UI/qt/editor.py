@@ -33,12 +33,18 @@ class CxxHighlighter(QSyntaxHighlighter):
             self._fmts[name] = f
 
     def highlightBlock(self, text):
+        # setFormat leak-a una DECREF of None per call (PySide6 bug): bilanciare
+        # sauve holding references to None, same workaround as QListWidget.addItem.
+        n = 0
         for name, rx in core.RULES:
             fmt = self._fmts[name]
             for m in rx.finditer(text):
                 if m.end() == m.start():
                     continue
                 self.setFormat(m.start(), m.end() - m.start(), fmt)
+                n += 1
+        if n:
+            core.keep_none(n)
 
 
 # ----------------------------------------------------------------------------
@@ -283,6 +289,7 @@ class Editor(QWidget):
         self.app.update_outline(self)
         self.app.bps_refresh(self)
         self.app.asm_refresh(self)
+        self.app.diagram_refresh(self)
         if self.fbar.isVisible():
             self.find_mark()
 
@@ -290,6 +297,7 @@ class Editor(QWidget):
         if self._job:
             self._job.stop()
             self.refresh()
+        self.app.diagram_refresh(self)
 
     def lsp_open(self):
         if self.app.lsp:
@@ -354,6 +362,7 @@ class Editor(QWidget):
             self.refresh()  # didChange a clangd + evidenziazione
         self.dirty = False
         self.app.refresh_tab(self)
+        self.app.diagram_refresh(self)
         if self.app.lsp:
             self.app.lsp.notify("textDocument/didSave", {"textDocument": {"uri": self.uri}})
 
@@ -375,6 +384,7 @@ class Editor(QWidget):
                 c.setPosition(a)
                 c.insertText(e["newText"])
         c.endUndoGroup()
+        self.app.diagram_refresh(self)
 
     # --- Trova / Sostituisci
     def _build_find_bar(self):
@@ -818,6 +828,7 @@ class Editor(QWidget):
             nc.setPosition(b0.position())
             nc.setPosition(b1.position() + b1.length(), QTextCursor.KeepAnchor)
             t.setTextCursor(nc)
+        self.app.diagram_refresh(self)
 
     # --- parentesi corrispondente
     def _mask(self, src):
@@ -833,6 +844,7 @@ class Editor(QWidget):
 
     def match_bracket(self):
         self.app.asm_cursor(self)  # dopo ogni tasto/click: l'assembly segue il cursore (esce subito se spento)
+        self.app.diagram_cursor(self)  # il diagramma segue il cursore
         t = self.text
         cur_pos = t.textCursor().position()
         cands = [cur_pos - 1] if cur_pos > 0 else []
@@ -1070,6 +1082,7 @@ class Editor(QWidget):
         self.app.lsp.request("textDocument/codeAction", {
             "textDocument": {"uri": self.uri}, "range": rng, "context": {"diagnostics": hit}},
             lambda r: self._show_actions(r, gp))
+        self.app.diagram_refresh(self)
 
     def _show_actions(self, actions, gp):
         from PySide6.QtWidgets import QMenu
@@ -1126,6 +1139,7 @@ class Editor(QWidget):
         self.app.lsp.request(method, params, cb)
         if then:
             QTimer.singleShot(3000, finish)  # se clangd non risponde, salva comunque
+        self.app.diagram_refresh(self)
 
     # --- trova riferimenti / rinomina
     def find_refs(self):
@@ -1136,6 +1150,7 @@ class Editor(QWidget):
         self.app.lsp.request("textDocument/references", {
             "textDocument": {"uri": self.uri}, "position": {"line": line - 1, "character": col},
             "context": {"includeDeclaration": True}}, self.app.show_refs)
+        self.app.diagram_refresh(self)
 
     def rename(self):
         from PySide6.QtWidgets import QInputDialog
@@ -1152,6 +1167,7 @@ class Editor(QWidget):
         self.app.lsp.request("textDocument/rename", {
             "textDocument": {"uri": self.uri}, "position": {"line": line - 1, "character": col},
             "newName": new.strip()}, self.app.rename_done)
+        self.app.diagram_refresh(self)
 
     # --- definizione, Ctrl+click, link e tooltip
     def goto_def(self, index_pos=None, method="textDocument/definition"):
@@ -1262,6 +1278,7 @@ class Editor(QWidget):
         uri = loc.get("uri") or loc.get("targetUri")
         rng = loc.get("range") or loc.get("targetSelectionRange")
         self.app.goto(core.uri_to_path(uri), rng["start"]["line"] + 1, rng["start"]["character"])
+        self.app.diagram_refresh(self)  # aggiorna il diagramma alla nuova posizione
 
     # --- evidenziazioni (diagnostiche, trova, parentesi, link, riga PC)
     def set_diags(self, diags):

@@ -48,8 +48,8 @@ def keep_none(n=1):
 # ----------------------------------------------------------------------------
 # Configurazione
 # ----------------------------------------------------------------------------
-DEFAULT_ZOOM = {"editor": 11, "tree": 10, "problems": 10, "output": 10, "chat": 10, "help": 10}  # punti
-ZOOM_NAMES = {"editor": "editor", "tree": "file", "problems": "problemi", "output": "output", "chat": "chat AI", "help": "help"}
+DEFAULT_ZOOM = {"editor": 11, "tree": 10, "problems": 10, "output": 10, "chat": 10, "help": 10, "diagram": 10}  # punti
+ZOOM_NAMES = {"editor": "editor", "tree": "file", "problems": "problemi", "output": "output", "chat": "chat AI", "help": "help", "diagram": "diagram"}
 CONFIG_PATH = Path.home() / ".config" / "cppide" / "config.json"
 DEFAULT_CONFIG = {
     "base_url": "http://localhost:1234/v1",  # deve includere /v1
@@ -68,6 +68,8 @@ DEFAULT_CONFIG = {
     "asm_opt": "-O0",
     "asm_syntax": "intel",  # intel | att
     "asm_scope": "funzione",  # funzione | file
+    "diagram_mode": "auto",  # auto | manual
+    "diagram_enabled": True,  # diagramma visivo delle funzioni
 }
 COMPILERS = {  # chiave: (etichetta, cartella di build, compilatore C abbinato)
     "auto": ("Predefinito di CMake", "build", None),

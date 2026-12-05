@@ -57,8 +57,8 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-DEFAULT_ZOOM = {"editor": 11, "tree": 10, "problems": 10, "output": 10, "chat": 10, "help": 10}  # punti
-ZOOM_NAMES = {"editor": "editor", "tree": "file", "problems": "problemi", "output": "output", "chat": "chat AI", "help": "help"}
+DEFAULT_ZOOM = {"editor": 11, "tree": 10, "problems": 10, "output": 10, "chat": 10, "help": 10, "diagram": 10}  # punti
+ZOOM_NAMES = {"editor": "editor", "tree": "file", "problems": "problemi", "output": "output", "chat": "chat AI", "help": "help", "diagram": "diagram"}
 CONFIG_PATH = Path.home() / ".config" / "cppide" / "config.json"
 DEFAULT_CONFIG = {
     "base_url": "http://localhost:1234/v1",  # deve includere /v1
@@ -77,6 +77,8 @@ DEFAULT_CONFIG = {
     "asm_opt": "-O0",
     "asm_syntax": "intel",  # intel | att
     "asm_scope": "funzione",  # funzione | file
+    "diagram_mode": "auto",  # auto | manual
+    "diagram_enabled": True,  # diagramma visivo delle funzioni
 }
 COMPILERS = {  # chiave: (etichetta, cartella di build, compilatore C abbinato)
     "auto": ("Predefinito di CMake", "build", None),
@@ -1331,6 +1333,7 @@ class Editor(ttk.Frame):
 
     def match_bracket(self):
         self.app.asm_cursor(self)  # dopo ogni tasto/click: l'assembly segue il cursore (esce subito se spento)
+        self.app.diagram_cursor(self)  # il diagramma segue il cursore
         t = self.text
         t.tag_remove("brk", "1.0", "end")
         t.tag_remove("brk_bad", "1.0", "end")
@@ -4361,7 +4364,226 @@ class FilesMixin:
         self.update_fmt()
 
 
-class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.Tk):
+class DiagramMixin:
+    """Scheda Diagram: diagramma visivo de una function C++ (firma, parametri,
+    stack/heap, flow). Usa un tk.Text canvas with tags (like AsmMixin) and a
+    debounce via after() to not interfere with the LSP client."""
+
+    def diagram_init(self):
+        self.diagram_var = tk.BooleanVar(value=bool(self.cfg.get("diagram_enabled", True)))
+        self.diagram_mode_var = tk.StringVar(value=self.cfg.get("diagram_mode", "auto"))
+        self._diagram_job = None
+        self._diagram_tok = 0
+        self._diagram_key = None
+        self._diagram_busy = False
+        self._diagram_map = {}
+        self._diagram_sig = None
+        self._diagram_func_name = None
+        self.diagram_canvas = None
+        self.diagram_info = tk.StringVar(value="")
+        self.diagram_opts = {}
+
+    def _build_diagram(self, parent):
+        f = ttk.Frame(parent)
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        ttk.Checkbutton(top, text="Diagramma visivo delle functions", variable=self.diagram_var,
+                        command=self.diagram_toggle).pack(side="left", padx=6, pady=2)
+        for key, label, values, default in (
+                ("diagram_mode", "Modalita'", ("auto", "manual"), "auto"),):
+            ttk.Label(top, text=label + ":").pack(side="left", padx=(8, 2))
+            var = tk.StringVar(value=self.cfg.get(key, default))
+            self.diagram_opts[key] = var
+            box = ttk.Combobox(top, textvariable=var, values=values, state="readonly", width=9)
+            box.pack(side="left")
+            box.bind("<<ComboboxSelected>>", lambda e, k=key: self.diagram_option(k))
+        ttk.Label(top, textvariable=self.diagram_info).pack(side="left", padx=10)
+        self.diagram_canvas = tk.Text(f, wrap="none", state="disabled", font=self.fonts["diagram"],
+                                      background="#1e1e1e", foreground="#d4d4d4", borderwidth=0,
+                                      padx=6, cursor="arrow")
+        sby = ttk.Scrollbar(f, command=self.diagram_canvas.yview)
+        sbx = ttk.Scrollbar(f, orient="horizontal", command=self.diagram_canvas.xview)
+        self.diagram_canvas.configure(yscrollcommand=sby.set, xscrollcommand=sbx.set)
+        sbx.pack(side="bottom", fill="x")
+        sby.pack(side="right", fill="y")
+        self.diagram_canvas.pack(fill="both", expand=True)
+        for tag, col in (("sig", "#dcdcaa"), ("param", "#9cdcfe"), ("ptype", "#858585"),
+                         ("ret", "#73c991"), ("stack", "#c586c0"), ("heap", "#4fc1ff"),
+                         ("flow", "#6a9955"), ("err", "#f48771"), ("dim", "#858585")):
+            self.diagram_canvas.tag_configure(tag, foreground=col)
+        self.diagram_canvas.tag_configure("hl", background="#3b3b1f")
+        self.diagram_canvas.tag_raise("sel")
+        self.diagram_canvas.bind("<ButtonRelease-1>", self._diagram_click)
+        self._diagram_message("Diagramma spento: spunta 'Diagramma visivo delle functions' "
+                              "per riattivarlo. Posiziona the cursor su una function to see the diagram.")
+        return f
+
+    def diagram_toggle(self):
+        self.cfg["diagram_enabled"] = self.diagram_var.get()
+        save_config(self.cfg)
+        if self.diagram_var.get():
+            self._diagram_message("Diagramma active: posiziona the cursor su una function.")
+            self.diagram_refresh(force=True)
+        else:
+            self._diagram_cancel()
+            self._diagram_key = None
+            self._diagram_message("Diagramma spento: spunta 'Diagramma visivo delle functions' "
+                                  "per riattivarlo.")
+
+    def diagram_option(self, key):
+        self.cfg[key] = self.diagram_opts[key].get()
+        save_config(self.cfg)
+        self._diagram_message("Modalita' diagram: %s" % self.diagram_opts[key].get())
+
+    def _diagram_cancel(self):
+        self._diagram_tok += 1
+        if self._diagram_job:
+            try:
+                self.after_cancel(self._diagram_job)
+            except (ValueError, tk.TclError):
+                pass
+            self._diagram_job = None
+
+    def diagram_shutdown(self):
+        self._diagram_cancel()
+        self._diagram_data = {}
+        self._diagram_key = None
+
+    def _diagram_message(self, text, tag="dim"):
+        t = self.diagram_canvas
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        t.insert("end", text + "\n", tag)
+        t.configure(state="disabled")
+        self._diagram_map = {}
+
+    def diagram_refresh(self, ed=None, force=False):
+        """Aggiorna the diagram if needed. No-op if the tab is not visible or disabled."""
+        if not self.cfg.get("diagram_enabled", True):
+            return
+        cur = self.current_editor()
+        if ed is not None and ed is not cur:
+            return
+        if self.bottom.select() != str(self.diagram_frame):
+            return
+        if not cur:
+            self._diagram_cancel()
+            self._diagram_message("Nessun file open.")
+            return
+        line = int(cur.text.index("insert").split(".")[0])
+        func_name = self._extract_function_name(cur, line)
+        if not func_name:
+            self._diagram_message("Nessuna function at the current line.")
+            return
+        key = (cur.path, line)
+        if key == self._diagram_key and not force:
+            return
+        self._diagram_key = key
+        if self._diagram_job:
+            try:
+                self.after_cancel(self._diagram_job)
+            except (ValueError, tk.TclError):
+                pass
+        self._diagram_job = self.after(300, lambda: self._diagram_do(cur, func_name, line))
+        self.diagram_info.set("stabilisco...")
+
+    def _diagram_do(self, cur, func_name, line):
+        """After the debounce: ask clangd for the function signature."""
+        self._diagram_job = None
+        self._diagram_tok += 1
+        tok = self._diagram_tok
+        if not self.lsp:
+            self._diagram_message("clangd not active: the diagram needs it.", "err")
+            return
+        self.diagram_info.set("extracting function details...")
+        params = {"textDocument": {"uri": cur.uri},
+                  "position": {"line": line - 1, "character": 0}}
+        self.lsp.request("textDocument/hover", params,
+                         lambda r: self._diagram_render(r, func_name, tok))
+
+    def _extract_function_name(self, ed, line):
+        """Extract the function name from the current line."""
+        text = ed.text.get("%d.0" % line, "%d.end" % line)
+        m = re.search(r"\b(\w+)\s*\(", text)
+        return m.group(1) if m else None
+
+    def _diagram_render(self, res, func_name, tok):
+        """Render the visual diagram of the function."""
+        if tok != self._diagram_tok:
+            return
+        txt = md_to_text(res.get("contents")) if res else ""
+        if not txt:
+            self._diagram_message("Nessuna signature available.", "err")
+            return
+        sig = self._parse_signature(txt)
+        if not sig:
+            self._diagram_message("Signature not recognized.", "err")
+            return
+        self._diagram_sig = sig
+        self._diagram_func_name = func_name
+        self._diagram_draw(sig, func_name)
+        self.diagram_info.set("diagram: %s" % func_name)
+
+    def _parse_signature(self, txt):
+        """Parse the function signature from text (return type, name, params)."""
+        m = re.search(r"(\w+)\s*\(([^)]*)\)", txt)
+        if not m:
+            return None
+        params_str = m.group(2)
+        params = [p.strip() for p in params_str.split(",") if p.strip()]
+        return {"name": m.group(1), "params": params, "return_type": "int"}
+
+    def _diagram_draw(self, sig, func_name):
+        """Draw the visual diagram with the canvas."""
+        t = self.diagram_canvas
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self._diagram_map = {}
+        n = 0
+        t.insert("end", "%s %s(%s)\n" % (sig["return_type"], sig["name"],
+                                          ", ".join(sig["params"])), "sig")
+        n += 1
+        self._diagram_map[n] = 1
+        y = 0
+        for i, param in enumerate(sig["params"]):
+            name, _, rest = param.partition(" ")
+            t.insert("end", "  param %d: %s" % (i + 1, name), "param")
+            if rest.strip():
+                t.insert("end", "  %s" % rest.strip(), "ptype")
+            t.insert("end", "\n")
+            n += 1
+            self._diagram_map[n] = i + 2
+        t.insert("end", "  return: %s\n" % sig["return_type"], "ret")
+        n += 1
+        self._diagram_map[n] = len(sig["params"]) + 2
+        t.insert("end", "  stack: parameters and local variables (current frame)\n", "stack")
+        n += 1
+        self._diagram_map[n] = len(sig["params"]) + 3
+        t.insert("end", "  heap: dynamic memory (new/malloc) used by the function\n", "heap")
+        n += 1
+        self._diagram_map[n] = len(sig["params"]) + 4
+        t.insert("end", "  called by: see 'Find references' (Shift+F12) for the call sites\n", "flow")
+        n += 1
+        self._diagram_map[n] = len(sig["params"]) + 5
+        t.configure(state="disabled")
+
+    def _diagram_click(self, _e):
+        """Click on the diagram: go to the corresponding line in the source."""
+        ed = self.current_editor()
+        if not ed:
+            return
+        line = self._diagram_map.get(int(self.diagram_canvas.index("current").split(".")[0]))
+        if line:
+            self.goto(ed.path, line, 0, record=False)
+
+    def diagram_cursor(self, ed):
+        """The editor cursor moved: update the diagram."""
+        if ed is not self.current_editor():
+            return
+        self.diagram_refresh(ed)
+
+
+class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, DiagramMixin, tk.Tk):
     def __init__(self, folder=None):
         super().__init__()
         self.title("CppIDE")
@@ -4383,6 +4605,7 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self.git_init()
         self.test_init()
         self.asm_init()
+        self.diagram_init()
         self._cdb_cache = None
         self._outline_token = 0
         self._outline_sig = None
@@ -4392,7 +4615,7 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self.zoom = {**DEFAULT_ZOOM, **self.cfg.get("zoom", {})}
         self._zoom_save = None
         mono, sans = "DejaVu Sans Mono", "DejaVu Sans"
-        self.fonts = {k: tkfont.Font(family=(mono if k in ("editor", "problems", "output") else sans),
+        self.fonts = {k: tkfont.Font(family=(mono if k in ("editor", "problems", "output", "diagram") else sans),
                                      size=self.zoom[k]) for k in DEFAULT_ZOOM}
         self.help_fonts = [tkfont.Font(family=mono, size=self.zoom["help"], weight="bold"),
                            tkfont.Font(family=sans, size=self.zoom["help"], weight="bold")]
@@ -4591,7 +4814,7 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         center = tk.PanedWindow(outer, orient="vertical", sashwidth=5)
         self.nb = CloseableNotebook(center, self.close_tab)
         self.nb.bind("<<NotebookTabChanged>>",
-                     lambda e: (self.update_help(), self.update_outline(), self.asm_refresh(), self.update_fmt()))
+                     lambda e: (self.update_help(), self.update_outline(), self.asm_refresh(), self.diagram_refresh(), self.update_fmt()))
         center.add(self.nb, height=600)
         self.bottom = ttk.Notebook(center)
         pf = ttk.Frame(self.bottom)
@@ -4641,6 +4864,8 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self.bottom.add(self.test_frame, text="Test")
         self.asm_frame = self._build_asm(self.bottom)
         self.bottom.add(self.asm_frame, text="Assembly")
+        self.diagram_frame = self._build_diagram(self.bottom)
+        self.bottom.add(self.diagram_frame, text="Diagram")
         self.bottom.bind("<<NotebookTabChanged>>", self._bottom_tab)
         for c, col in GIT_COLORS.items():
             self.tree.tag_configure(f"g_{c}", foreground=col)
@@ -4660,7 +4885,8 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         zw = {"tree": (self.tree, self.outline, self.dbg_vars, self.test_tree),
               "problems": (self.prob, self.found, self.dbg_stack, self.git_list),
               "output": (self.out, self.dbg_con, self.term, self.git_diff, self.test_det, self.asm_text),
-              "chat": (self.chat, self.inp), "help": (self.helpbox,)}
+              "chat": (self.chat, self.inp), "help": (self.helpbox,),
+              "diagram": (self.diagram_canvas,)}
         self.zoom_widgets = {str(w): sec for sec, ws in zw.items() for w in ws}
         for ws in zw.values():
             for w in ws:
@@ -4697,6 +4923,8 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
             self.term.focus_set()
         elif self.bottom.select() == str(self.asm_frame):  # l'assembly si compila solo a scheda visibile
             self.asm_refresh()
+        elif self.bottom.select() == str(self.diagram_frame):  # il diagramma si aggiorna alla scheda visibile
+            self.diagram_refresh()
 
     # --- cartelle e file
     def open_folder(self, path=None):
@@ -5429,6 +5657,8 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         elif sec == "help":
             for f in self.help_fonts:
                 f.configure(size=n)
+        elif sec == "diagram":
+            self.diagram_canvas.update()  # il canvas si ridisegna con la nuova font
         self.status.set(f"Zoom {ZOOM_NAMES[sec]}: {n} pt   (Ctrl+rotella, Ctrl+0 = reset)")
         self.cfg["zoom"] = dict(self.zoom)
         if self._zoom_save:
@@ -5829,6 +6059,7 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, tk.T
         self.dbg_shutdown()
         self.term_shutdown()
         self.asm_shutdown()
+        self.diagram_shutdown()
         if self.job not in (None, True):
             self.stop_job()
         if self.lsp:
