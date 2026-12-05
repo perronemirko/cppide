@@ -20,6 +20,10 @@ class FilesMixin:
         self._files_root, self._files_time, self._files_busy = None, 0.0, False
         self._qp = None
         self._ext_busy = False
+        self._dir_mtime = {}
+        self._fs_job = QTimer(self)
+        self._fs_job.timeout.connect(self._fs_watch_tick)
+        self._fs_job.start(1000)
 
     # --- utilita'
     def _need_project(self):
@@ -605,6 +609,36 @@ class FilesMixin:
         self.ai_send()
 
     # --- modifiche fatte fuori dall'IDE
+    # --- detection of new/removed files (external): watch mtime of open folders
+    def _fs_snapshot(self):
+        """Return {dir_path: mtime} for every folder currently expanded in the tree."""
+        snap = {}
+
+        def walk(item):
+            for i in range(item.childCount()):
+                k = item.child(i)
+                p = k.data(0, Qt.UserRole) or ""
+                if p and os.path.isdir(p) and k.isExpanded():
+                    try:
+                        snap[p] = os.stat(p).st_mtime_ns
+                    except OSError:
+                        snap[p] = None
+                    walk(k)
+
+        for i in range(self.tree.topLevelItemCount()):
+            walk(self.tree.topLevelItem(i))
+        return snap
+
+    def _fs_watch_tick(self):
+        if not self.root_dir:
+            return
+        snap = self._fs_snapshot()
+        changed = any(snap.get(p) != m for p, m in self._dir_mtime.items()) or \
+                  any(snap.get(p) != m for p, m in snap.items() if p not in self._dir_mtime)
+        self._dir_mtime = snap
+        if changed:
+            self._after_fs_change()
+
     def check_external(self):
         if self._ext_busy:
             return

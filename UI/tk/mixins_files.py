@@ -40,12 +40,14 @@ class FilesMixin:
         self._files_root, self._files_time, self._files_busy = None, 0.0, False
         self._qp = None
         self._ext_busy = False
+        self._dir_mtime = {}
         for seq, fn in (("<Control-p>", self.quick_open), ("<Control-t>", self.quick_symbol),
                         ("<Control-n>", self.new_file), ("<Control-S>", self.save_as),
                         ("<F4>", self.switch_header_source)):
             self.bind_all(seq, self._global_key(fn))
         self.tree.bind("<Button-3>", self._tree_menu)
         self.bind("<FocusIn>", self._ext_focus, add="+")
+        self.after(1000, self._fs_watch_tick)
 
     def _global_key(self, fn):
         def handler(e):
@@ -644,6 +646,39 @@ class FilesMixin:
                     self.status.set(f"{name} ricaricato: era cambiato sul disco")
         finally:
             self._ext_busy = False
+
+    # --- detection of new/removed files (external): watch mtime of open folders
+    def _fs_snapshot(self):
+        """Return {dir_path: mtime} for every folder currently expanded in the tree."""
+        snap = {}
+
+        def walk(iid):
+            for k in self.tree.get_children(iid):
+                v = self.tree.item(k, "values")
+                p = str(v[0]) if v else ""
+                if p and os.path.isdir(p) and self._tree_is_open(self.tree, k):
+                    try:
+                        snap[p] = os.stat(p).st_mtime_ns
+                    except OSError:
+                        snap[p] = None
+                    walk(k)
+
+        walk("")
+        return snap
+
+    def _fs_watch_tick(self):
+        if not self.root_dir:
+            return
+        try:
+            snap = self._fs_snapshot()
+        except tk.TclError:
+            return
+        changed = any(snap.get(p) != m for p, m in self._dir_mtime.items()) or \
+                  any(snap.get(p) != m for p, m in snap.items() if p not in self._dir_mtime)
+        self._dir_mtime = snap
+        if changed:
+            self._after_fs_change()
+        self.after(1000, self._fs_watch_tick)
 
     def reload_editor(self, ed):
         """Rilegge il file dal disco mantenendo cursore, scorrimento e breakpoint."""
