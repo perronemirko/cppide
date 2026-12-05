@@ -34,16 +34,22 @@ class DiagramCanvas(QWidget):
         self.app = app
         self.sig = None       # {name, params, return_type} della funzione corrente
         self.func_name = None
+        self.structure = None  # dict della classe/namespace/struct corrente ({label, name, head_line, groups})
         self._map = {}        # riga di sorgente -> y del diagramma (per il click)
         self.setMinimumSize(600, 400)
 
     def set_sig(self, sig, func_name):
-        self.sig, self.func_name = sig, func_name
+        self.sig, self.func_name, self.structure = sig, func_name, None
+        self._map = {}
+        self.update()
+
+    def set_structure(self, structure):
+        self.structure, self.sig, self.func_name = structure, None, None
         self._map = {}
         self.update()
 
     def clear(self):
-        self.sig, self.func_name = None, None
+        self.sig, self.func_name, self.structure = None, None, None
         self._map = {}
         self.update()
 
@@ -51,6 +57,10 @@ class DiagramCanvas(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor("#1e1e1e"))
+        if self.structure:
+            self._paint_structure(p)
+            p.end()
+            return
         if not self.sig:
             p.setPen(QColor("#858585"))
             p.setFont(QFont("DejaVu Sans", self.app.zoom.get("diagram", 10)))
@@ -101,6 +111,44 @@ class DiagramCanvas(QWidget):
         self._map[len(self.sig['params']) + 5] = y
 
         p.end()
+
+    def _paint_structure(self, p):
+        """Draw the structural diagram of a class/namespace/struct/enum: header + nested types, methods, members."""
+        st = self.structure
+        font = self.app.zoom.get("diagram", 10)
+        p.setFont(QFont("DejaVu Sans", font, QFont.Bold))
+        p.setPen(QColor("#dcdcaa"))
+        y = 40
+        p.drawText(20, y, "%s %s {" % (st["label"], st["name"]))
+        self._map[1] = y
+        y += 30
+        order = [3, 5, 23, 22, 6, 7, 8, 9, 10, 11, 13, 14]
+        shown = 0
+        for ck in order:
+            if ck not in st["groups"]:
+                continue
+            if ck in (3, 5, 23, 22):
+                pen, pre = QColor("#6a9955"), "  nested %s" % {3: "namespace", 5: "class", 23: "struct", 22: "enum"}[ck]
+            elif ck in (6, 7, 8):
+                pen, pre = QColor("#73c991"), "  method"
+            else:
+                pen, pre = QColor("#9cdcfe"), "  member"
+            for nm, detail, line in st["groups"][ck]:
+                p.setPen(pen)
+                p.drawText(20, y, "%s: %s" % (pre, nm))
+                if detail:
+                    p.setPen(QColor("#858585"))
+                    p.drawText(360, y, detail)
+                self._map[shown + 2] = line
+                y += 30
+                shown += 1
+        if not shown:
+            p.setPen(QColor("#858585"))
+            p.drawText(20, y, "  (no members reported)")
+            y += 30
+        p.setPen(QColor("#dcdcaa"))
+        p.drawText(20, y, "}")
+        self._map[shown + 2] = st["head_line"]
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:

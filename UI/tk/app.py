@@ -4575,10 +4575,6 @@ class DiagramMixin:
             self._diagram_message("Nessun file open.")
             return
         line = int(cur.text.index("insert").split(".")[0])
-        func_name = self._extract_function_name(cur, line)
-        if not func_name:
-            self._diagram_message("Nessuna function at the current line.")
-            return
         key = (cur.path, line)
         if key == self._diagram_key and not force:
             return
@@ -4588,22 +4584,109 @@ class DiagramMixin:
                 self.after_cancel(self._diagram_job)
             except (ValueError, tk.TclError):
                 pass
-        self._diagram_job = self.after(300, lambda: self._diagram_do(cur, func_name, line))
+        self._diagram_job = self.after(300, lambda: self._diagram_do(cur, line))
         self.diagram_info.set("stabilisco...")
 
-    def _diagram_do(self, cur, func_name, line):
-        """After the debounce: ask clangd for the function signature."""
+    def _diagram_do(self, cur, line):
+        """After the debounce: resolve the symbol at the cursor via documentSymbol,
+        then branch: function/method -> hover signature diagram; class/namespace/struct/enum -> structural diagram."""
         self._diagram_job = None
         self._diagram_tok += 1
         tok = self._diagram_tok
         if not self.lsp:
             self._diagram_message("clangd not active: the diagram needs it.", "err")
             return
-        self.diagram_info.set("extracting function details...")
-        params = {"textDocument": {"uri": cur.uri},
-                  "position": {"line": line - 1, "character": 0}}
-        self.lsp.request("textDocument/hover", params,
-                         lambda r: self._diagram_render(r, func_name, tok))
+        self.diagram_info.set("resolving symbol...")
+        self.lsp.request("textDocument/documentSymbol", {"textDocument": {"uri": cur.uri}},
+                         lambda r: self._diagram_symbol(r, cur, line, tok))
+
+    def _enclosing_symbol(self, items, line):
+        """Innermost symbol whose selectionRange contains 'line' (1-based). Returns (kind, name, sym) or None."""
+        best = None
+
+        def walk(items):
+            for s in items:
+                rng = s.get("selectionRange") or (s.get("location") or {}).get("range") or s.get("range")
+                if not rng:
+                    continue
+                a = rng["start"]["line"] + 1
+                b = rng["end"]["line"] + 1
+                if a <= line <= b:
+                    best = (s.get("kind"), s.get("name", "?"), s)
+                    walk(s.get("children") or [])
+        walk(items or [])
+        return best
+
+    def _diagram_symbol(self, res, cur, line, tok):
+        """Dispatch the diagram by the kind of the symbol under the cursor."""
+        if tok != self._diagram_tok:
+            return
+        enc = self._enclosing_symbol(res or [], line)
+        if not enc:
+            self._diagram_message("Nessuna symbol at the current line.")
+            return
+        kind, name, sym = enc
+        if kind in (6, 7, 8, 9):  # function / method / constructor / field: keep the function diagram
+            self.diagram_info.set("extracting function details...")
+            rng = sym.get("selectionRange") or sym.get("range")
+            pos = rng["start"] if rng else {"line": line - 1, "character": 0}
+            self.lsp.request("textDocument/hover",
+                             {"textDocument": {"uri": cur.uri},
+                              "position": {"line": pos["line"], "character": pos["character"]}},
+                             lambda r: self._diagram_render(r, name, tok))
+        elif kind in (2, 3, 5, 22, 23):  # module / namespace / class / enum / struct: structural diagram
+            self._diagram_draw_structure(sym, name, kind)
+        else:
+            self._diagram_message("Nessuna diagram for this symbol.")
+
+    def _diagram_draw_structure(self, sym, name, kind):
+        """Draw the structural diagram of a class/namespace/struct/enum: nested types,
+        methods and members. Each line maps back to its source line (click to jump)."""
+        label = {2: "module", 3: "namespace", 5: "class", 22: "enum", 23: "struct"}.get(kind, "type")
+        t = self.diagram_canvas
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        self._diagram_map = {}
+        rng = sym.get("selectionRange") or sym.get("range")
+        head_line = (rng["start"]["line"] + 1) if rng else 1
+        n = 0
+        t.insert("end", "%s %s {\n" % (label, name), "sig")
+        n += 1
+        self._diagram_map[n] = head_line
+        groups = {}
+        for c in sym.get("children") or []:
+            crng = c.get("selectionRange") or c.get("range")
+            if not crng:
+                continue
+            groups.setdefault(c.get("kind"), []).append(
+                (c.get("name", "?"), (c.get("detail") or "")[:50], crng["start"]["line"] + 1))
+        order = [3, 5, 23, 22, 6, 7, 8, 9, 10, 11, 13, 14]
+        shown = 0
+        for ck in order:
+            if ck not in groups:
+                continue
+            if ck in (3, 5, 22, 23):
+                tag, pre = "flow", "  nested %s" % {3: "namespace", 5: "class", 22: "enum", 23: "struct"}[ck]
+            elif ck in (6, 7, 8):
+                tag, pre = "ret", "  method"
+            else:
+                tag, pre = "param", "  member"
+            for nm, detail, line in groups[ck]:
+                t.insert("end", "%s: %s" % (pre, nm), tag)
+                if detail:
+                    t.insert("end", "  %s" % detail, "ptype")
+                t.insert("end", "\n")
+                n += 1
+                self._diagram_map[n] = line
+                shown += 1
+        if not shown:
+            t.insert("end", "  (no members reported)\n", "dim")
+            n += 1
+        t.insert("end", "}\n", "sig")
+        n += 1
+        self._diagram_map[n] = head_line
+        t.configure(state="disabled")
+        self.diagram_info.set("diagram: %s %s" % (label, name))
 
     def _extract_function_name(self, ed, line):
         """Extract the function name from the current line."""
