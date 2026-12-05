@@ -729,6 +729,34 @@ RULE_RX = dict(RULES)
 COLORS = {"kw": "#569cd6", "num": "#b5cea8", "pre": "#c586c0", "str": "#ce9178", "com": "#6a9955"}
 
 
+def fold_regions(src):
+    """List of (open_line, close_line) 1-based for each '{...}' block spanning >=2 lines.
+    Ignores braces inside strings/comments (same mask as match_bracket). Used for code folding."""
+    mask = bytearray(len(src))
+    for name in ("str", "com"):
+        for m in RULE_RX[name].finditer(src):
+            mask[m.start():m.end()] = b"\1" * (m.end() - m.start())
+    starts = [1]
+    for i, ch in enumerate(src):
+        if ch == "\n":
+            starts.append(i + 1)
+    stack = []
+    out = []
+    for i, ch in enumerate(src):
+        if mask[i]:
+            continue
+        if ch == "{":
+            stack.append(i)
+        elif ch == "}":
+            if stack:
+                o = stack.pop()
+                lo = bisect.bisect_right(starts, o)
+                hi = bisect.bisect_right(starts, i)
+                if hi > lo:
+                    out.append((lo, hi))
+    return out
+
+
 def md_to_text(contents):
     """Converte la risposta textDocument/hover (markdown) in testo semplice per il tooltip."""
     if isinstance(contents, dict):
@@ -782,6 +810,11 @@ class Editor(ttk.Frame):
         self._mask_cache = None
         self.bp_n = 0             # contatore per i nomi dei segnaposto dei breakpoint
         self.pc_line = None       # riga corrente del debugger
+        self.folded = set()       # open_line (1-based) dei blocos collapsed
+        self._fold_regions = []   # [(open_line, close_line)] collapsible blocos
+        self._fold_open = set()   # open_line (1-based) dei blocos collapsible
+        self._hidden_lines = set()  # riges visualmente hidden (inner of a folded block)
+        self._fold_n = 0          # contatore for the fold marker column
 
         self.lines = tk.Text(self, width=5, padx=4, takefocus=0, borderwidth=0, cursor="arrow",
                              background="#252526", foreground="#858585", state="disabled", font=self.app.fonts["editor"])
@@ -795,12 +828,19 @@ class Editor(ttk.Frame):
         self.ysb = ttk.Scrollbar(self, command=self._yview)
         xsb = ttk.Scrollbar(self, orient="horizontal", command=self.text.xview)
         self.text.configure(yscrollcommand=self._on_yscroll, xscrollcommand=xsb.set)
-        self.lines.grid(row=0, column=0, sticky="ns")
-        self.text.grid(row=0, column=1, sticky="nsew")
-        self.ysb.grid(row=0, column=2, sticky="ns")
-        xsb.grid(row=1, column=1, sticky="ew")
+        self.fold = tk.Text(self, width=1, padx=2, takefocus=0, borderwidth=0, cursor="arrow",
+                            background="#252526", foreground="#c8c8c8", state="disabled", font=self.app.fonts["editor"])
+        self.fold.tag_configure("fm", justify="left")
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.fold.bind(ev, lambda e: "break")
+        self.fold.bind("<Button-1>", self._fold_click)  # click sul marker = fold/unfold
+        self.fold.grid(row=0, column=0, sticky="ns")
+        self.lines.grid(row=0, column=1, sticky="ns")
+        self.text.grid(row=0, column=2, sticky="nsew")
+        self.ysb.grid(row=0, column=3, sticky="ns")
+        xsb.grid(row=1, column=2, sticky="ew")
         self.rowconfigure(0, weight=1)
-        self.columnconfigure(1, weight=1)
+        self.columnconfigure(2, weight=1)
         self._build_find_bar()
 
         for name, color in COLORS.items():
@@ -813,6 +853,7 @@ class Editor(ttk.Frame):
         self.text.tag_configure("brk_bad", background="#7a2f2f")
         self.text.tag_configure("link", foreground="#4fc1ff", underline=True)
         self.text.tag_configure("pc", background="#4a4a1f")
+        self.text.tag_configure("fold", background="#1e1e1e", foreground="#1e1e1e")  # collapsed: invisible
         self.lines.tag_configure("bpg", background="#b02a2a", foreground="#ffffff")
         self.lines.tag_configure("pcg", background="#d7ba3a", foreground="#000000")
         self.lines.tag_raise("pcg")
@@ -859,10 +900,12 @@ class Editor(ttk.Frame):
     def _yview(self, *a):
         self.text.yview(*a)
         self.lines.yview(*a)
+        self.fold.yview(*a)
 
     def _on_yscroll(self, first, last):
         self.ysb.set(first, last)
         self.lines.yview_moveto(first)
+        self.fold.yview_moveto(first)
 
     def update_lines(self):
         n = int(self.text.index("end-1c").split(".")[0])
@@ -872,8 +915,22 @@ class Editor(ttk.Frame):
             self.lines.delete("1.0", "end")
             self.lines.insert("1.0", "\n".join(map(str, range(1, n + 1))), "r")
             self.lines.configure(state="disabled")
+            self._build_fold_column()
         self.draw_gutter()
         self.lines.yview_moveto(self.text.yview()[0])
+        self.fold.yview_moveto(self.text.yview()[0])
+
+    def _build_fold_column(self):
+        """Fill the fold marker column: '+' expandable / '-' collapsed on each block start."""
+        n = self._n
+        rows = [" "] * (n + 1)  # 1-based
+        for lo in self._fold_open:
+            if 1 <= lo <= n:
+                rows[lo] = "-" if lo in self.folded else "+"
+        self.fold.configure(state="normal")
+        self.fold.delete("1.0", "end")
+        self.fold.insert("1.0", "\n".join(rows[1:]), "fm")
+        self.fold.configure(state="disabled")
 
     # --- breakpoint (segnaposto nel testo, quindi seguono le modifiche) e riga corrente del debugger
     def bp_lines(self):
@@ -916,6 +973,49 @@ class Editor(ttk.Frame):
         if self.pc_line:
             g.tag_add("pcg", f"{self.pc_line}.0", f"{self.pc_line}.end")
 
+    # --- folding: collapse/expand a {...} block (function, namespace, ...)
+    def recompute_fold(self):
+        """Recompute collapsible regions and the set of visually hidden lines."""
+        src = self.text.get("1.0", "end-1c")
+        self._fold_regions = fold_regions(src)
+        self._fold_open = {lo for lo, _hi in self._fold_regions}
+        self.folded &= self._fold_open
+        hidden = set()
+        for lo, hi in self._fold_regions:
+            if lo in self.folded:
+                hidden.update(range(lo + 1, hi + 1))
+        self._hidden_lines = hidden
+
+    def apply_fold_tags(self):
+        """Hide inner lines of folded blocks (fg == background -> invisible)."""
+        t = self.text
+        t.tag_remove("fold", "1.0", "end")
+        for ln in self._hidden_lines:
+            t.tag_add("fold", f"{ln}.0", f"{ln}.end+1c")
+
+    def toggle_fold(self, line=None):
+        """Fold/unfold the block whose '{' is on 'line' (default: cursor line)."""
+        t = self.text
+        line = line or int(t.index("insert").split(".")[0])
+        if line not in self._fold_open:
+            return "break"
+        if line in self.folded:
+            self.folded.discard(line)
+        else:
+            self.folded.add(line)
+        self.recompute_fold()
+        self.apply_fold_tags()
+        self._build_fold_column()
+        self.fold.yview_moveto(t.yview()[0])
+        return "break"
+
+    def _fold_click(self, e):
+        try:
+            self.toggle_fold(int(self.fold.index(f"@0,{e.y}").split(".")[0]))
+        except tk.TclError:
+            pass
+        return "break"
+
     def set_pc(self, line):
         self.clear_pc()
         self.pc_line = line
@@ -937,6 +1037,8 @@ class Editor(ttk.Frame):
             self.text.tag_remove(name, "1.0", "end")
             for m in rx.finditer(src):
                 self.text.tag_add(name, idx(m.start()), idx(m.end()))
+        self.recompute_fold()
+        self.apply_fold_tags()
 
     # --- modifiche e sync con il server
     def _modified(self, _e):
@@ -956,6 +1058,8 @@ class Editor(ttk.Frame):
         self._job = None
         self.highlight()
         self.update_lines()
+        self._build_fold_column()
+        self.fold.yview_moveto(self.text.yview()[0])
         self.sync()
         self.app.update_help(self)
         self.app.update_outline(self)
@@ -4637,11 +4741,27 @@ class App(FilesMixin, AsmMixin, TestMixin, GitMixin, TermMixin, DebugMixin, Diag
                 fn, args = UI.get_nowait()
                 try:
                     fn(*args)
+                except KeyboardInterrupt:  # Ctrl+C: quit the app cleanly (mirror Qt)
+                    self.quit()
+                    return
                 except Exception:
                     traceback.print_exc()
         except queue.Empty:
             pass
         self.after(30, self._pump)
+
+    def report_callback_exception(self, exc, val, tb):
+        """Ctrl+C (KeyboardInterrupt) inside a Tk callback: quit cleanly, no traceback noise.
+
+        tkinter's CallWrapper catches every exception raised by a bound callback and
+        routes it here (see _report_exception). The default prints "Exception in Tkinter
+        callback" + a traceback, which is pure noise on Ctrl+C. We intercept it: KeyboardInterrupt
+        exits the app cleanly (like the Qt backend); any other error keeps the default report."""
+        if exc is KeyboardInterrupt:
+            self.quit()
+            return
+        print("Exception in Tkinter callback", file=sys.stderr)
+        traceback.print_exception(exc, val, tb)
 
     # --- UI
     def _ed(self, fn):
