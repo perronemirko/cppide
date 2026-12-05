@@ -488,6 +488,36 @@ PRE_LINE_RX = re.compile(r"^[ \t]*#[ \t]*\w+[^\n]*")
 COLORS = {"kw": "#569cd6", "num": "#b5cea8", "pre": "#c586c0", "str": "#ce9178", "com": "#6a9955"}
 
 
+def fold_regions(src):
+    """List of (open_line, close_line) 1-based for each '{...}' block spanning >=2 lines.
+    Ignores braces inside strings/comments (same mask as match_bracket). Used for code folding."""
+    mask = bytearray(len(src))
+    for name in ("str", "com"):
+        for m in RULE_RX[name].finditer(src):
+            mask[m.start():m.end()] = b"\1" * (m.end() - m.start())
+    # line index (1-based) for each char offset
+    line = 1
+    starts = [1]  # starts[i] = char offset of line i+1
+    for i, ch in enumerate(src):
+        if ch == "\n":
+            starts.append(i + 1)
+    stack = []
+    out = []
+    for i, ch in enumerate(src):
+        if mask[i]:
+            continue
+        if ch == "{":
+            stack.append(i)
+        elif ch == "}":
+            if stack:
+                o = stack.pop()
+                lo = bisect.bisect_right(starts, o)  # 1-based line of '{'
+                hi = bisect.bisect_right(starts, i)  # 1-based line of '}'
+                if hi > lo:
+                    out.append((lo, hi))
+    return out
+
+
 def md_to_text(contents):
     """Converte la risposta textDocument/hover (markdown) in testo semplice per il tooltip."""
     if isinstance(contents, dict):

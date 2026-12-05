@@ -96,6 +96,12 @@ class Gutter(QWidget):
                 else:
                     p.setPen(QColor("#858585"))
                 p.drawText(x, y + p.fontMetrics().ascent(), num)
+                # fold marker: '-' collapsed / '+' expandable, at left gutter strip
+                ln = i + 1
+                if ln in self.editor._fold_open:
+                    p.setPen(QColor("#c8c8c8"))
+                    glyph = "-" if ln in self.editor.folded else "+"
+                    p.drawText(3, y + p.fontMetrics().ascent(), glyph)
             i += 1
             b = b.next()
         p.end()
@@ -110,7 +116,12 @@ class Gutter(QWidget):
             while b.isValid():
                 rect = layout.blockBoundingRect(b).translated(self.editor.text.contentOffset()).toRect()
                 if rect.top() <= y < rect.bottom():
-                    self.editor.toggle_bp(i + 1)
+                    ln = i + 1
+                    # click on the left fold strip (where +/- is drawn) toggles folding
+                    if int(e.position().x()) < 14 and ln in self.editor._fold_open:
+                        self.editor.toggle_fold(ln)
+                    else:
+                        self.editor.toggle_bp(ln)
                     break
                 i += 1
                 b = b.next()
@@ -145,6 +156,11 @@ class Editor(QWidget):
         self.pc_line = None            # riga corrente del debugger
         self._diag_ranges = []         # [(start, end, tag)] diagnostiche da evidenziare
         self._loading = False          # True durante modifiche programmatiche: non accende il pallino
+
+        self.folded = set()            # open_line (1-based) dei blocos collapsed
+        self._fold_regions = []        # [(open_line, close_line)] collapsible blocos
+        self._hidden_lines = set()     # riges visualmente hidden (inner of a folded block)
+        self._fold_open = set()        # open_line (1-based) dei blocos collapsible
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -279,6 +295,41 @@ class Editor(QWidget):
     def highlight(self):
         """Re-highlight the whole document with the C++ syntax highlighter."""
         self.hl.rehighlight()
+        self.recompute_fold()
+
+    def _line_range(self, line):
+        """(start, end) absolute offsets of a 1-based line (end excludes newline)."""
+        b = self.text.document().findBlockByLineNumber(line - 1)
+        if not b.isValid():
+            return None
+        return b.position(), b.position() + b.length()
+
+    # --- folding: collapse/expand a {...} block (function, namespace, ...)
+    def recompute_fold(self):
+        """Recompute collapsible regions and the set of visually hidden lines."""
+        src = self.get_text()
+        self._fold_regions = core.fold_regions(src)
+        self._fold_open = {lo for lo, _hi in self._fold_regions}
+        valid = self._fold_open
+        self.folded &= valid
+        hidden = set()
+        for lo, hi in self._fold_regions:
+            if lo in self.folded:
+                hidden.update(range(lo + 1, hi + 1))
+        self._hidden_lines = hidden
+
+    def toggle_fold(self, line=None):
+        """Fold/unfold the block whose '{' is on 'line' (default: cursor line)."""
+        line = line or self.cursor_lc()[0]
+        if line not in {lo for lo, _hi in self._fold_regions}:
+            return
+        if line in self.folded:
+            self.folded.discard(line)
+        else:
+            self.folded.add(line)
+        self.recompute_fold()
+        self.apply_overlays()
+        self.gutter.update()
 
     def refresh(self):
         self._job = None
@@ -1343,4 +1394,9 @@ class Editor(QWidget):
         pc = getattr(self, "_brk_sel", None)
         if pc and self.pc_line:
             add(pc[0], pc[1], bg="#4a4a1f")
+        # folded blocks: hide inner lines (fg == background -> invisible text)
+        for ln in self._hidden_lines:
+            r = self._line_range(ln)
+            if r and r[1] > r[0]:
+                add(r[0], r[1], bg="#1e1e1e", fg="#1e1e1e")
         self.text.setExtraSelections(sel)
